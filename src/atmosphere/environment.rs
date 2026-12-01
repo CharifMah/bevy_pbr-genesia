@@ -114,16 +114,32 @@ pub(super) fn prepare_atmosphere_probe_bind_groups(
     mut commands: Commands,
 ) {
     for (entity, textures) in &probes {
+        let (
+            Some(atmosphere_uniform),
+            Some(settings_uniform),
+            Some(transforms_uniform),
+            Some(view_uniform),
+            Some(lights_uniform),
+        ) = (
+            atmosphere_uniforms.binding(),
+            settings_uniforms.binding(),
+            atmosphere_transforms.uniforms().binding(),
+            view_uniforms.uniforms.binding(),
+            lights_uniforms.view_gpu_lights.binding(),
+        )
+        else {
+            continue;
+        };
         let environment = render_device.create_bind_group(
             "environment_bind_group",
             &pipeline_cache.get_bind_group_layout(&layouts.environment),
             &BindGroupEntries::with_indices((
                 // uniforms
-                (0, atmosphere_uniforms.binding().unwrap()),
-                (1, settings_uniforms.binding().unwrap()),
-                (2, atmosphere_transforms.uniforms().binding().unwrap()),
-                (3, view_uniforms.uniforms.binding().unwrap()),
-                (4, lights_uniforms.view_gpu_lights.binding().unwrap()),
+                (0, atmosphere_uniform),
+                (1, settings_uniform),
+                (2, transforms_uniform),
+                (3, view_uniform),
+                (4, lights_uniform),
                 // atmosphere luts and sampler
                 (8, &textures.transmittance_lut.default_view),
                 (9, &textures.multiscattering_lut.default_view),

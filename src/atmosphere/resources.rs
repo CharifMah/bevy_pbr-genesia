@@ -600,6 +600,15 @@ pub(crate) struct AtmosphereBindGroups {
     pub sky_view_lut: BindGroup,
     pub aerial_view_lut: BindGroup,
     pub render_sky: BindGroup,
+    key: AtmosphereBindGroupsKey,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct AtmosphereBindGroupsKey {
+    buffers: [Option<BufferId>; 5],
+    texture_views: [TextureViewId; 7],
+    samplers: [SamplerId; 2],
+    msaa: Msaa,
 }
 
 #[derive(Copy, Clone, Debug, thiserror::Error)]
@@ -626,8 +635,14 @@ pub(super) fn prepare_atmosphere_bind_groups(
             &AtmosphereTextures,
             &ViewDepthStencilTexture,
             &Msaa,
+            Option<&AtmosphereBindGroups>,
         ),
-        (With<Camera3d>, With<ExtractedAtmosphere>),
+        (
+            With<Camera3d>,
+            With<ExtractedAtmosphere>,
+            With<ExtractedView>,
+            With<AtmosphereTransformsOffset>,
+        ),
     >,
     render_device: Res<RenderDevice>,
     layouts: Res<AtmosphereBindGroupLayouts>,
@@ -670,7 +685,17 @@ pub(super) fn prepare_atmosphere_bind_groups(
         .binding()
         .ok_or(AtmosphereBindGroupError::LightUniforms)?;
 
-    for (entity, atmosphere, textures, view_depth_texture, msaa) in &views {
+    let buffers = [
+        atmosphere_uniforms.buffer(),
+        atmosphere_transforms.uniforms().buffer(),
+        settings_uniforms.buffer(),
+        view_uniforms.uniforms.buffer(),
+        lights_uniforms.view_gpu_lights.buffer(),
+    ]
+    .map(|buffer| buffer.map(Buffer::id));
+    let samplers = [medium_sampler.sampler().id(), atmosphere_sampler.id()];
+
+    for (entity, atmosphere, textures, view_depth_texture, msaa, cached) in &views {
         let Some(depth_view) = view_depth_texture
             .attachment
             .depth_stencil_views()
@@ -681,6 +706,24 @@ pub(super) fn prepare_atmosphere_bind_groups(
         let gpu_medium = gpu_media
             .get(atmosphere.medium)
             .ok_or(ScatteringMediumMissingError(atmosphere.medium))?;
+
+        let key = AtmosphereBindGroupsKey {
+            buffers,
+            texture_views: [
+                textures.transmittance_lut.default_view.id(),
+                textures.multiscattering_lut.default_view.id(),
+                textures.sky_view_lut.default_view.id(),
+                textures.aerial_view_lut.default_view.id(),
+                depth_view.id(),
+                gpu_medium.density_lut_view.id(),
+                gpu_medium.scattering_lut_view.id(),
+            ],
+            samplers,
+            msaa: *msaa,
+        };
+        if cached.is_some_and(|bind_groups| bind_groups.key == key) {
+            continue;
+        }
 
         let transmittance_lut = render_device.create_bind_group(
             "transmittance_lut_bind_group",
@@ -797,6 +840,7 @@ pub(super) fn prepare_atmosphere_bind_groups(
             sky_view_lut,
             aerial_view_lut,
             render_sky,
+            key,
         });
     }
 

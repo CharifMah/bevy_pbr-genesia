@@ -1,8 +1,9 @@
 import package::atmosphere::{
-    bindings::{view, settings},
+    bindings::{atmosphere, view, settings},
     bruneton_functions::sample_transmittance_lut_segment,
     functions::{
-        sample_transmittance_lut,
+        sample_transmittance_lut, sample_density_lut, get_local_r,
+        ABSORPTION_DENSITY, SCATTERING_DENSITY,
         sample_sky_view_lut, direction_world_to_atmosphere,
         uv_to_ray_direction, uv_to_ndc, sample_aerial_view_lut,
         sample_sun_radiance, ndc_to_camera_dist, raymarch_atmosphere, 
@@ -27,6 +28,26 @@ struct RenderSkyOutput {
     @location(0) @blend_src(1) transmittance: vec4<f32>,
     @else
     @location(0) inscattering: vec4<f32>,
+}
+
+const FLAT_SEGMENT_ALTITUDE_SPAN: f32 = 0.02;
+const FLAT_SEGMENT_SLOPE: f32 = 0.1;
+const FLAT_SEGMENT_STEPS: u32 = 2u;
+
+fn segment_transmittance(r: f32, mu: f32, t: f32) -> vec3<f32> {
+    let thickness = atmosphere.outer_radius - atmosphere.inner_radius;
+    let flat_span = max(thickness * FLAT_SEGMENT_ALTITUDE_SPAN, t * FLAT_SEGMENT_SLOPE);
+    if abs(get_local_r(r, mu, t) - r) > flat_span {
+        return sample_transmittance_lut_segment(r, mu, t);
+    }
+    let step_length = t / f32(FLAT_SEGMENT_STEPS);
+    var extinction = vec3(0.0);
+    for (var i = 0u; i < FLAT_SEGMENT_STEPS; i++) {
+        let r_i = get_local_r(r, mu, (f32(i) + 0.5) * step_length);
+        extinction += sample_density_lut(r_i, ABSORPTION_DENSITY)
+            + sample_density_lut(r_i, SCATTERING_DENSITY);
+    }
+    return exp(-extinction * step_length);
 }
 
 @fragment
@@ -60,7 +81,7 @@ fn main(in: FullscreenVertexOutput) -> RenderSkyOutput {
     } else {
         let t = ndc_to_camera_dist(vec3(uv_to_ndc(in.uv), depth));
         inscattering = sample_aerial_view_lut(in.uv, t);
-        transmittance = sample_transmittance_lut_segment(r, mu, t);
+        transmittance = segment_transmittance(r, mu, t);
         if should_raymarch {
             let result = raymarch_atmosphere(world_pos, ray_dir_ws, t, max_samples, in.uv, false);
             inscattering = result.inscattering;

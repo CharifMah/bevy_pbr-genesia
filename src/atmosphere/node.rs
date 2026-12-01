@@ -1,11 +1,15 @@
+use alloc::collections::VecDeque;
 use bevy_camera::{MainPassResolutionOverride, Viewport};
-use bevy_ecs::system::Res;
+use bevy_ecs::resource::Resource;
+use bevy_ecs::system::{Res, ResMut};
 use bevy_math::{UVec2, Vec3Swizzles};
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     extract_component::DynamicUniformIndex,
-    render_resource::{ComputePass, ComputePassDescriptor, PipelineCache, RenderPassDescriptor},
+    render_resource::{
+        ComputePass, ComputePassDescriptor, PipelineCache, RenderPassDescriptor, TextureViewId,
+    },
     renderer::{RenderContext, ViewQuery},
     view::{ViewTarget, ViewUniformOffset},
 };
@@ -14,11 +18,59 @@ use crate::{resources::GpuAtmosphere, ViewLightsUniformOffset};
 
 use super::{
     resources::{
-        AtmosphereBindGroups, AtmosphereLutPipelines, AtmosphereTransformsOffset,
-        RenderSkyPipelineId,
+        AtmosphereBindGroups, AtmosphereLutPipelines, AtmosphereTextures,
+        AtmosphereTransformsOffset, RenderSkyPipelineId,
     },
-    GpuAtmosphereSettings,
+    ExtractedAtmosphere, GpuAtmosphereSettings,
 };
+
+const CUISSONS_RETENUES: usize = 32;
+
+#[derive(Resource, Default)]
+pub struct FixedLutsCache(VecDeque<FixedLuts>);
+
+#[derive(Clone, Copy, PartialEq)]
+struct FixedLuts {
+    _Textures: [TextureViewId; 2],
+    _Parametres: u64,
+}
+
+impl FixedLutsCache {
+    fn Noter(&mut self, pCuisson: FixedLuts) {
+        self.0.retain(|lAncienne| {
+            lAncienne
+                ._Textures
+                .iter()
+                .all(|lTexture| !pCuisson._Textures.contains(lTexture))
+        });
+        if self.0.len() == CUISSONS_RETENUES {
+            self.0.pop_front();
+        }
+        self.0.push_back(pCuisson);
+    }
+}
+
+fn fold(mut pEtat: u64, pMot: u32) -> u64 {
+    pEtat ^= u64::from(pMot);
+    pEtat.wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+fn fixed_luts_key(pAtmosphere: &ExtractedAtmosphere, pSettings: &GpuAtmosphereSettings) -> u64 {
+    let mut lEtat = 0xcbf2_9ce4_8422_2325;
+    for lComposante in pAtmosphere.ground_albedo.to_array() {
+        lEtat = fold(lEtat, lComposante.to_bits());
+    }
+    lEtat = fold(lEtat, pAtmosphere.inner_radius.to_bits());
+    lEtat = fold(lEtat, pAtmosphere.outer_radius.to_bits());
+    for lComposante in pAtmosphere.world_to_atmosphere.to_cols_array() {
+        lEtat = fold(lEtat, lComposante.to_bits());
+    }
+    lEtat = fold(lEtat, pSettings.transmittance_lut_size.x);
+    lEtat = fold(lEtat, pSettings.transmittance_lut_size.y);
+    lEtat = fold(lEtat, pSettings.multiscattering_lut_size.x);
+    lEtat = fold(lEtat, pSettings.multiscattering_lut_size.y);
+    lEtat
+}
 
 pub fn atmosphere_luts(
     view: ViewQuery<(
@@ -29,9 +81,12 @@ pub fn atmosphere_luts(
         &AtmosphereTransformsOffset,
         &ViewUniformOffset,
         &ViewLightsUniformOffset,
+        Option<&ExtractedAtmosphere>,
+        &AtmosphereTextures,
     )>,
     pipelines: Res<AtmosphereLutPipelines>,
     pipeline_cache: Res<PipelineCache>,
+    mut pCuites: ResMut<FixedLutsCache>,
     mut ctx: RenderContext,
 ) {
     let (
@@ -42,6 +97,8 @@ pub fn atmosphere_luts(
         atmosphere_transforms_offset,
         view_uniforms_offset,
         lights_uniforms_offset,
+        atmosphere,
+        textures,
     ) = view.into_inner();
 
     let (
@@ -77,37 +134,52 @@ pub fn atmosphere_luts(
         compute_pass.dispatch_workgroups(workgroups_x, workgroups_y, 1);
     }
 
+    let lCuisson = atmosphere.map(|lAtmosphere| FixedLuts {
+        _Textures: [
+            textures.transmittance_lut.default_view.id(),
+            textures.multiscattering_lut.default_view.id(),
+        ],
+        _Parametres: fixed_luts_key(lAtmosphere, settings),
+    });
+    let lFixesCuites = lCuisson.is_some_and(|lCuisson| pCuites.0.contains(&lCuisson));
+
     // Transmittance LUT
 
-    luts_pass.set_pipeline(transmittance_lut_pipeline);
-    luts_pass.set_bind_group(
-        0,
-        &bind_groups.transmittance_lut,
-        &[
-            atmosphere_uniforms_offset.index(),
-            settings_uniforms_offset.index(),
-        ],
-    );
+    if !lFixesCuites {
+        luts_pass.set_pipeline(transmittance_lut_pipeline);
+        luts_pass.set_bind_group(
+            0,
+            &bind_groups.transmittance_lut,
+            &[
+                atmosphere_uniforms_offset.index(),
+                settings_uniforms_offset.index(),
+            ],
+        );
 
-    dispatch_2d(&mut luts_pass, settings.transmittance_lut_size);
+        dispatch_2d(&mut luts_pass, settings.transmittance_lut_size);
 
-    // Multiscattering LUT
+        // Multiscattering LUT
 
-    luts_pass.set_pipeline(multiscattering_lut_pipeline);
-    luts_pass.set_bind_group(
-        0,
-        &bind_groups.multiscattering_lut,
-        &[
-            atmosphere_uniforms_offset.index(),
-            settings_uniforms_offset.index(),
-        ],
-    );
+        luts_pass.set_pipeline(multiscattering_lut_pipeline);
+        luts_pass.set_bind_group(
+            0,
+            &bind_groups.multiscattering_lut,
+            &[
+                atmosphere_uniforms_offset.index(),
+                settings_uniforms_offset.index(),
+            ],
+        );
 
-    luts_pass.dispatch_workgroups(
-        settings.multiscattering_lut_size.x,
-        settings.multiscattering_lut_size.y,
-        1,
-    );
+        luts_pass.dispatch_workgroups(
+            settings.multiscattering_lut_size.x,
+            settings.multiscattering_lut_size.y,
+            1,
+        );
+    }
+
+    if !lFixesCuites && let Some(lCuisson) = lCuisson {
+        pCuites.Noter(lCuisson);
+    }
 
     // Sky View LUT
 

@@ -67,6 +67,8 @@ use tracing::info;
 
 use crate::Bluenoise;
 
+const MIRROR_TILE_SIZE: u32 = 8;
+
 /// Stores the bind group layouts for the environment map generation pipelines
 #[derive(Resource)]
 pub struct GeneratorBindGroupLayouts {
@@ -268,11 +270,13 @@ pub fn initialize_generated_environment_map_resources(
     let samplers = GeneratorSamplers { linear };
 
     // Pipelines
-    let shader_defs: Vec<ShaderDefVal> = if cfg!(feature = "bluenoise_texture") {
-        vec![ShaderDefVal::Int("HAS_BLUE_NOISE".into(), 1)]
-    } else {
-        vec![]
-    };
+    let mut shader_defs = vec![ShaderDefVal::UInt(
+        "MIRROR_TILE_SIZE".into(),
+        MIRROR_TILE_SIZE,
+    )];
+    if cfg!(feature = "bluenoise_texture") {
+        shader_defs.push(ShaderDefVal::Int("HAS_BLUE_NOISE".into(), 1));
+    }
 
     let env_filter_shader = load_embedded_asset!(asset_server.as_ref(), "environment_filter.wesl");
     let copy_shader = load_embedded_asset!(asset_server.as_ref(), "copy.wesl");
@@ -649,8 +653,7 @@ pub fn prepare_generated_environment_map_bind_groups(
         // Create irradiance bind group
         let irradiance_constants = FilteringConstants {
             mip_level: 0.0,
-            // 32 phi, 32 theta = 1024 samples total
-            sample_count: 1024,
+            sample_count: 64,
             roughness: 1.0,
             noise_size_bits,
         };
@@ -884,9 +887,12 @@ pub fn filtering_system(
             for (mip, bind_group) in bind_groups.radiance.iter().enumerate() {
                 compute_pass.set_bind_group(0, bind_group, &[]);
 
-                // Calculate dispatch size based on mip level
-                let mip_size = base_size >> mip;
-                let workgroup_count = mip_size.div_ceil(8);
+                let mip_size = (base_size >> mip).max(1);
+                let workgroup_count = if mip == 0 {
+                    mip_size.div_ceil(MIRROR_TILE_SIZE)
+                } else {
+                    mip_size
+                };
 
                 // Dispatch for all 6 faces
                 compute_pass.dispatch_workgroups(workgroup_count, workgroup_count, 6);
@@ -910,8 +916,8 @@ pub fn filtering_system(
             compute_pass.set_pipeline(irradiance_pipeline);
             compute_pass.set_bind_group(0, &bind_groups.irradiance, &[]);
 
-            // 32×32 texture processed with 8×8 workgroups for all 6 faces
-            compute_pass.dispatch_workgroups(4, 4, 6);
+            let irradiance_size = env_map_light.diffuse_map.texture_descriptor.size.width;
+            compute_pass.dispatch_workgroups(irradiance_size, irradiance_size, 6);
 
             irr_span.end(&mut compute_pass);
         }

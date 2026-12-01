@@ -52,133 +52,106 @@ fn calculate_environment_map_lod(pdf: f32, width: f32, samples: f32) -> f32 {
     return 0.5 * log2(omega_s / omega_p);
 }
 
-@compute
-@workgroup_size(8, 8, 1)
-fn generate_radiance_map(@builtin(global_invocation_id) global_id: vec3u) {
+const VOIES: u32 = 64u;
+const COTE_DE_TUILE: u32 = constants::MIRROR_TILE_SIZE;
+
+var<workgroup> partielles: array<vec4f, VOIES>;
+
+fn tours(echantillons: u32) -> u32 {
+    return (echantillons + VOIES - 1u) / VOIES;
+}
+
+fn reduire(voie: u32, valeur: vec4f) -> vec4f {
+    partielles[voie] = valeur;
+    workgroupBarrier();
+    for (var ecart = VOIES / 2u; ecart > 0u; ecart = ecart / 2u) {
+        if (voie < ecart) {
+            partielles[voie] = partielles[voie] + partielles[voie + ecart];
+        }
+        workgroupBarrier();
+    }
+    return partielles[0];
+}
+
+fn copier_le_miroir(groupe: vec3u, voie: u32) {
     let size = textureDimensions(output_texture).xy;
-    let source_width = f32(textureDimensions(input_texture, 0).x);
-    let invSize = 1.0 / vec2f(size);
-
-    let coords = vec2u(global_id.xy);
-    let face = global_id.z;
-
+    let coords = groupe.xy * COTE_DE_TUILE + vec2u(voie % COTE_DE_TUILE, voie / COTE_DE_TUILE);
     if (any(coords >= size)) {
         return;
     }
+    let uv = (vec2f(coords) + 0.5) / vec2f(size);
+    let normal = sample_cube_dir(uv, groupe.z);
+    textureStore(output_texture, coords, groupe.z, vec4f(sample_environment(normal, 0.0).rgb, 1.0));
+}
 
-    // Convert texture coordinates to direction vector
-    let uv = (vec2f(coords) + 0.5) * invSize;
-    let normal = sample_cube_dir(uv, face);
-
-    // For radiance map, view direction = normal for perfect reflection
-    let view = normal;
-
-    // Convert perceptual roughness to physical microfacet roughness
-    let perceptual_roughness = constants.roughness;
-    let roughness = lighting::perceptualRoughnessToRoughness(perceptual_roughness);
-
-    // Get blue noise offset for stratification
-    let vector_noise = sample_noise(coords);
-
-    var radiance = vec3f(0.0);
-    var total_weight = 0.0;
-
-    // Skip sampling for mirror reflection (roughness = 0)
-    if (roughness < 0.01) {
-        radiance = sample_environment(normal, 0.0).rgb;
-        textureStore(output_texture, coords, face, vec4f(radiance, 1.0));
-        return;
-    }
-
-    // For higher roughness values, use importance sampling
+fn echantillon_de_radiance(i: u32, normal: vec3f, roughness: f32, bruit: vec2f, source_width: f32) -> vec4f {
     let sample_count = constants.sample_count;
-
-    for (var i = 0u; i < sample_count; i++) {
-        // Get sample coordinates from Hammersley sequence with blue noise offset
-        var xi = hammersley_2d(i, sample_count);
-        xi = fract(xi + vector_noise.rg); // Apply Cranley-Patterson rotation
-
-        // Sample the GGX distribution with the spherical-cap VNDF method
-        let light_dir = lighting::sample_visible_ggx(xi, roughness, normal, view);
-
-        // Calculate weight (N·L)
-        let NdotL = dot(normal, light_dir);
-
-        if (NdotL > 0.0) {
-            // Reconstruct the microfacet half-vector from view and light and compute PDF terms
-            let half_vector = normalize(view + light_dir);
-            let NdotH = dot(normal, half_vector);
-            let NdotV = dot(normal, view);
-
-            // Get the geometric shadowing term
-            let G = lighting::G_Smith(NdotV, NdotL, roughness);
-
-            // PDF that matches the bounded-VNDF sampling
-            let pdf = lighting::ggx_vndf_pdf(view, NdotH, roughness);
-
-            // Calculate LOD using filtered importance sampling
-            // This is crucial to avoid fireflies and improve quality
-            let lod = calculate_environment_map_lod(pdf, source_width, f32(sample_count));
-
-            // Get source mip level - ensure we don't go negative
-            let source_mip = max(0.0, lod);
-
-            // Sample environment map with the light direction
-            var sample_color = sample_environment(light_dir, source_mip).rgb;
-
-            // Accumulate weighted sample, including geometric term
-            radiance += sample_color * NdotL * G;
-            total_weight += NdotL * G;
-        }
+    let xi = fract(hammersley_2d(i, sample_count) + bruit);
+    let light_dir = lighting::sample_visible_ggx(xi, roughness, normal, normal);
+    let NdotL = dot(normal, light_dir);
+    if (NdotL <= 0.0) {
+        return vec4f(0.0);
     }
+    let NdotH = dot(normal, normalize(normal + light_dir));
+    let G = lighting::G_Smith(dot(normal, normal), NdotL, roughness);
+    let pdf = lighting::ggx_vndf_pdf(normal, NdotH, roughness);
+    let lod = calculate_environment_map_lod(pdf, source_width, f32(sample_count));
+    return vec4f(sample_environment(light_dir, max(0.0, lod)).rgb, 1.0) * (NdotL * G);
+}
 
-    // Normalize by total weight
-    if (total_weight > 0.0) {
-        radiance = radiance / total_weight;
-    }
+const COSINUS_MIN_D_IRRADIANCE: f32 = 0.001;
 
-    // Write result to output texture
-    textureStore(output_texture, coords, face, vec4f(radiance, 1.0));
+fn echantillon_d_irradiance(i: u32, coords: vec2u, face: u32, normal: vec3f, source_width: f32) -> vec4f {
+    var rng: u32 = (coords.x * 2131358057u) ^ (coords.y * 3416869721u) ^ (face * 1199786941u) ^ (i * 566200673u);
+    let sample_dir = sample_cosine_hemisphere(normal, &rng);
+    let pdf = max(dot(normal, sample_dir), COSINUS_MIN_D_IRRADIANCE) / PI;
+    let lod = calculate_environment_map_lod(pdf, source_width, f32(constants.sample_count));
+    return vec4f(sample_environment(sample_dir, max(0.0, lod)).rgb, 0.0);
 }
 
 @compute
-@workgroup_size(8, 8, 1)
-fn generate_irradiance_map(@builtin(global_invocation_id) global_id: vec3u) {
-    let size = textureDimensions(output_texture).xy;
-    let invSize = 1.0 / vec2f(size);
-
-    let coords = vec2u(global_id.xy);
-    let face = global_id.z;
-
-    if (any(coords >= size)) {
+@workgroup_size(64, 1, 1)
+fn generate_radiance_map(@builtin(workgroup_id) groupe: vec3u, @builtin(local_invocation_index) voie: u32) {
+    if (constants.mip_level == 0.0) {
+        copier_le_miroir(groupe, voie);
         return;
     }
-
-    // Convert texture coordinates to direction vector
-    let uv = (vec2f(coords) + 0.5) * invSize;
-    let normal = sample_cube_dir(uv, face);
-
-    var irradiance = vec3f(0.0);
-
-    // Use uniform sampling on a hemisphere
-    for (var i = 0u; i < constants.sample_count; i++) {
-        // Build a deterministic RNG seed for this pixel / sample
-        // 4 randomly chosen 32-bit primes
-        var rng: u32 = (coords.x * 2131358057u) ^ (coords.y * 3416869721u) ^ (face * 1199786941u) ^ (i * 566200673u);
-
-        // Sample a direction from the upper hemisphere around the normal
-        var sample_dir = sample_cosine_hemisphere(normal, &rng);
-
-        // Sample environment with level 0 (no mip)
-        var sample_color = sample_environment(sample_dir, 0.0).rgb;
-
-        // Accumulate the contribution
-        irradiance += sample_color;
+    let size = textureDimensions(output_texture).xy;
+    let source_width = f32(textureDimensions(input_texture, 0).x);
+    let coords = groupe.xy;
+    let normal = sample_cube_dir((vec2f(coords) + 0.5) / vec2f(size), groupe.z);
+    let roughness = lighting::perceptualRoughnessToRoughness(constants.roughness);
+    let bruit = sample_noise(coords).rg;
+    var cumul = vec4f(0.0);
+    for (var tour = 0u; tour < tours(constants.sample_count); tour++) {
+        let i = tour * VOIES + voie;
+        if (i < constants.sample_count) {
+            cumul += echantillon_de_radiance(i, normal, roughness, bruit, source_width);
+        }
     }
+    let total = reduire(voie, cumul);
+    if (voie == 0u) {
+        let radiance = select(total.rgb, total.rgb / total.w, total.w > 0.0);
+        textureStore(output_texture, coords, groupe.z, vec4f(radiance, 1.0));
+    }
+}
 
-    // Normalize by number of samples (cosine-weighted sampling already accounts for PDF)
-    irradiance = irradiance / f32(constants.sample_count);
-
-    // Write result to output texture
-    textureStore(output_texture, coords, face, vec4f(irradiance, 1.0));
+@compute
+@workgroup_size(64, 1, 1)
+fn generate_irradiance_map(@builtin(workgroup_id) groupe: vec3u, @builtin(local_invocation_index) voie: u32) {
+    let size = textureDimensions(output_texture).xy;
+    let coords = groupe.xy;
+    let normal = sample_cube_dir((vec2f(coords) + 0.5) / vec2f(size), groupe.z);
+    let source_width = f32(textureDimensions(input_texture, 0).x);
+    var cumul = vec4f(0.0);
+    for (var tour = 0u; tour < tours(constants.sample_count); tour++) {
+        let i = tour * VOIES + voie;
+        if (i < constants.sample_count) {
+            cumul += echantillon_d_irradiance(i, coords, groupe.z, normal, source_width);
+        }
+    }
+    let total = reduire(voie, cumul);
+    if (voie == 0u) {
+        textureStore(output_texture, coords, groupe.z, vec4f(total.rgb / f32(constants.sample_count), 1.0));
+    }
 }
